@@ -15,7 +15,23 @@ from models import BookSide, Market, Portfolio
 
 
 # ============================================================
-# РЕШЕНИЕ СТРАТЕГИИ
+# ПАРАМЕТРЫ СТРАТЕГИИ V2.2
+# ============================================================
+
+# Желаемая минимальная прибыль при любом исходе.
+TARGET_GUARANTEED_PNL = 0.02
+
+# В последние секунды допускается защитный хедж
+# с небольшим гарантированным минусом.
+MAX_EMERGENCY_HEDGE_LOSS = 0.04
+
+# За сколько секунд до завершения разрешается
+# защитная ребалансировка с небольшим минусом.
+EMERGENCY_HEDGE_WINDOW_SEC = 60.0
+
+
+# ============================================================
+# РЕШЕНИЕ
 # ============================================================
 
 @dataclass(slots=True)
@@ -78,25 +94,17 @@ def _simulate(
 
 
 # ============================================================
-# НОРМАЛИЗАЦИЯ ИМПУЛЬСА BINANCE
+# BINANCE
 # ============================================================
 
 def _normalized_change(
     coin: str,
     change: float | None,
 ) -> float:
-    """
-    Приводит изменение Binance к приблизительно сопоставимой шкале.
-
-    BTC: $50 движения ≈ 1 единица.
-    ETH: $2 движения ≈ 1 единица.
-    """
-
     if change is None:
         return 0.0
 
     divisor = 50.0 if coin == "BTC" else 2.0
-
     normalized = change / divisor
 
     return max(
@@ -111,15 +119,6 @@ def _impulse_score(
     change_5s: float | None,
     change_20s: float | None,
 ) -> float:
-    """
-    Небольшой контртрендовый фильтр.
-
-    Рост Binance немного повышает оценку DOWN.
-    Падение Binance немного повышает оценку UP.
-
-    Импульс не является основным сигналом.
-    """
-
     short_change = _normalized_change(
         coin,
         change_5s,
@@ -135,6 +134,7 @@ def _impulse_score(
         + medium_change * 0.30
     )
 
+    # Небольшой контртрендовый бонус.
     if side == "DOWN" and combined > 0:
         return min(
             combined * 0.06,
@@ -151,7 +151,7 @@ def _impulse_score(
 
 
 # ============================================================
-# ПРОВЕРКА СТАКАНА
+# СТАКАН
 # ============================================================
 
 def _valid_book(book: BookSide) -> bool:
@@ -189,17 +189,6 @@ def _first_trade_decisions(
     reference_change_5s: float | None,
     reference_change_20s: float | None,
 ) -> list[Decision]:
-    """
-    Первая покупка не может улучшить worst PnL относительно нуля.
-
-    Поэтому первая сделка оценивается отдельно:
-    - цена;
-    - спред;
-    - потенциальная прибыль выбранной стороны;
-    - умеренный контртрендовый бонус;
-    - ограничение максимального риска.
-    """
-
     decisions: list[Decision] = []
     before = _state(portfolio)
 
@@ -232,11 +221,8 @@ def _first_trade_decisions(
             else candidate.pnl_if_down
         )
 
-        # Чем контракт дешевле, тем выше потенциальная выплата
-        # относительно вложенной суммы.
         value_score = 1.0 - price
 
-        # Не хотим начинать с экстремально дорогого контракта.
         expensive_penalty = max(
             0.0,
             price - 0.65,
@@ -251,7 +237,6 @@ def _first_trade_decisions(
             reference_change_20s,
         )
 
-        # Базовый исследовательский score первой сделки.
         score = (
             value_score * 0.65
             + selected_profit * 0.04
@@ -260,7 +245,6 @@ def _first_trade_decisions(
             - expensive_penalty
         )
 
-        # В paper v2 первая сделка использует более мягкий порог.
         first_trade_threshold = min(
             MIN_SCORE,
             0.10,
@@ -298,10 +282,11 @@ def _first_trade_decisions(
 
 
 # ============================================================
-# РЕБАЛАНСИРОВКА ПОЗИЦИИ
+# РЕБАЛАНСИРОВКА
 # ============================================================
 
 def _rebalance_decisions(
+    now: float,
     market: Market,
     portfolio: Portfolio,
     up: BookSide,
@@ -312,6 +297,8 @@ def _rebalance_decisions(
 ) -> list[Decision]:
     decisions: list[Decision] = []
     before = _state(portfolio)
+
+    seconds_left = market.end_timestamp - now
 
     current_worst = portfolio.worst_pnl
 
@@ -326,150 +313,169 @@ def _rebalance_decisions(
         else "DOWN"
     )
 
-    for side, book in (
-        ("UP", up),
-        ("DOWN", down),
+    # После первой покупки рассматриваем только слабую сторону.
+    selected_book = (
+        up
+        if weaker_side == "UP"
+        else down
+    )
+
+    if not _valid_book(selected_book):
+        return decisions
+
+    price = float(selected_book.ask)
+    spread = float(selected_book.spread)
+
+    candidate = _simulate(
+        portfolio,
+        weaker_side,
+        price,
+        quantity,
+    )
+
+    if candidate.total_spent > MAX_MARKET_CAPITAL_USDC:
+        return decisions
+
+    if candidate.worst_pnl < -MAX_WORST_PNL_LOSS:
+        return decisions
+
+    worst_improvement = (
+        candidate.worst_pnl
+        - current_worst
+    )
+
+    new_gap = abs(
+        candidate.pnl_if_up
+        - candidate.pnl_if_down
+    )
+
+    balance_improvement = (
+        current_gap
+        - new_gap
+    )
+
+    # --------------------------------------------------------
+    # НОРМАЛЬНЫЙ ВЫГОДНЫЙ ХЕДЖ
+    # --------------------------------------------------------
+
+    profitable_hedge = (
+        candidate.worst_pnl
+        >= TARGET_GUARANTEED_PNL
+    )
+
+    # --------------------------------------------------------
+    # ЗАЩИТНЫЙ ХЕДЖ ПЕРЕД КОНЦОМ
+    # --------------------------------------------------------
+
+    emergency_window = (
+        seconds_left
+        <= EMERGENCY_HEDGE_WINDOW_SEC
+    )
+
+    emergency_hedge = (
+        emergency_window
+        and candidate.worst_pnl
+        >= -MAX_EMERGENCY_HEDGE_LOSS
+        and candidate.worst_pnl
+        > current_worst
+    )
+
+    # Если выгодной пары нет и до конца ещё далеко —
+    # ждём улучшения цены.
+    if not profitable_hedge and not emergency_hedge:
+        return decisions
+
+    impulse_bonus = _impulse_score(
+        market.coin,
+        weaker_side,
+        reference_change_5s,
+        reference_change_20s,
+    )
+
+    spread_penalty = spread * 1.75
+
+    cheapness = 0.50 - price
+
+    score = (
+        worst_improvement * 1.10
+        + balance_improvement * 0.25
+        + cheapness * 0.12
+        + impulse_bonus
+        - spread_penalty
+    )
+
+    if profitable_hedge:
+        mode = "PROFITABLE_HEDGE"
+        score += 0.40
+    else:
+        mode = "EMERGENCY_HEDGE"
+        score -= 0.10
+
+    effective_threshold = min(
+        MIN_SCORE,
+        0.05,
+    )
+
+    if score < effective_threshold:
+        return decisions
+
+    after = _state(candidate)
+
+    # При равных количествах UP и DOWN эта величина
+    # показывает среднюю суммарную цену пары.
+    pair_average = None
+
+    if (
+        candidate.up_qty > 0
+        and candidate.down_qty > 0
     ):
-        if not _valid_book(book):
-            continue
-
-        price = float(book.ask)
-        spread = float(book.spread)
-
-        candidate = _simulate(
-            portfolio,
-            side,
-            price,
-            quantity,
+        up_average = (
+            candidate.up_spent
+            / candidate.up_qty
         )
 
-        if candidate.total_spent > MAX_MARKET_CAPITAL_USDC:
-            continue
-
-        if candidate.worst_pnl < -MAX_WORST_PNL_LOSS:
-            continue
-
-        new_gap = abs(
-            candidate.pnl_if_up
-            - candidate.pnl_if_down
+        down_average = (
+            candidate.down_spent
+            / candidate.down_qty
         )
 
-        worst_improvement = (
-            candidate.worst_pnl
-            - current_worst
+        pair_average = (
+            up_average
+            + down_average
         )
 
-        balance_improvement = (
-            current_gap
-            - new_gap
+    reason = (
+        f"{mode}; "
+        f"weaker={weaker_side}; "
+        f"worst_delta={worst_improvement:+.3f}; "
+        f"worst_after={candidate.worst_pnl:+.3f}; "
+        f"balance_delta={balance_improvement:+.3f}; "
+        f"pair_avg={pair_average:.4f}; "
+        f"ask={price:.4f}; "
+        f"spread={spread:.4f}; "
+        f"seconds_left={seconds_left:.1f}; "
+        f"impulse={impulse_bonus:+.3f}; "
+        f"ref5s={(reference_change_5s or 0):+.2f}; "
+        f"ref20s={(reference_change_20s or 0):+.2f}"
+    )
+
+    decisions.append(
+        Decision(
+            side=weaker_side,
+            price=price,
+            quantity=quantity,
+            score=score,
+            reason=reason,
+            before=before,
+            after=after,
         )
-
-        selected_side_bonus = (
-            0.22
-            if side == weaker_side
-            else -0.10
-        )
-
-        cheapness = (
-            0.50 - price
-        )
-
-        impulse_bonus = _impulse_score(
-            market.coin,
-            side,
-            reference_change_5s,
-            reference_change_20s,
-        )
-
-        spread_penalty = (
-            spread * 1.75
-        )
-
-        expensive_penalty = max(
-            0.0,
-            price - 0.75,
-        ) * 0.80
-
-        # Если оба сценария уже прибыльны, защищаем прибыль
-        # и требуем более сильного основания для новой сделки.
-        guaranteed_profit_penalty = (
-            0.25
-            if portfolio.worst_pnl > 0
-            else 0.0
-        )
-
-        score = (
-            worst_improvement * 0.90
-            + balance_improvement * 0.22
-            + selected_side_bonus
-            + cheapness * 0.18
-            + impulse_bonus
-            - spread_penalty
-            - expensive_penalty
-            - guaranteed_profit_penalty
-        )
-
-        # Покупка сильной стороны допускается только при
-        # заметно привлекательной цене.
-        if (
-            side != weaker_side
-            and price > 0.35
-        ):
-            score -= 0.20
-
-        # Для исследования немного ослабляем основной порог,
-        # но не разрешаем явно плохие сделки.
-        effective_threshold = min(
-            MIN_SCORE,
-            0.05,
-        )
-
-        improves_portfolio = (
-            worst_improvement > 0.01
-            or balance_improvement > quantity * 0.20
-            or (
-                side == weaker_side
-                and price <= 0.35
-            )
-        )
-
-        if not improves_portfolio:
-            continue
-
-        if score < effective_threshold:
-            continue
-
-        after = _state(candidate)
-
-        reason = (
-            "REBALANCE; "
-            f"weaker={weaker_side}; "
-            f"worst_delta={worst_improvement:+.3f}; "
-            f"balance_delta={balance_improvement:+.3f}; "
-            f"ask={price:.4f}; "
-            f"spread={spread:.4f}; "
-            f"impulse={impulse_bonus:+.3f}; "
-            f"ref5s={(reference_change_5s or 0):+.2f}; "
-            f"ref20s={(reference_change_20s or 0):+.2f}"
-        )
-
-        decisions.append(
-            Decision(
-                side=side,
-                price=price,
-                quantity=quantity,
-                score=score,
-                reason=reason,
-                before=before,
-                after=after,
-            )
-        )
+    )
 
     return decisions
 
 
 # ============================================================
-# ГЛАВНАЯ ФУНКЦИЯ ВЫБОРА
+# ВЫБОР РЕШЕНИЯ
 # ============================================================
 
 def choose_decision(
@@ -489,15 +495,12 @@ def choose_decision(
         market.end_timestamp - now
     )
 
-    # Не входим сразу после открытия рынка.
     if market_second < START_DELAY_SEC:
         return None
 
-    # Не открываем новые позиции слишком близко к расчёту.
     if seconds_left <= STOP_BEFORE_END_SEC:
         return None
 
-    # Защита от слишком частых покупок.
     if (
         portfolio.last_trade_timestamp > 0
         and now - portfolio.last_trade_timestamp
@@ -505,8 +508,16 @@ def choose_decision(
     ):
         return None
 
-    # Лимит капитала одного рынка.
     if portfolio.total_spent >= MAX_MARKET_CAPITAL_USDC:
+        return None
+
+    # Если уже получили нужную гарантированную прибыль,
+    # больше позицию не увеличиваем.
+    if (
+        portfolio.trade_count > 0
+        and portfolio.worst_pnl
+        >= TARGET_GUARANTEED_PNL
+    ):
         return None
 
     quantity = float(
@@ -528,6 +539,7 @@ def choose_decision(
         )
     else:
         candidates = _rebalance_decisions(
+            now=now,
             market=market,
             portfolio=portfolio,
             up=up,
@@ -547,7 +559,7 @@ def choose_decision(
 
 
 # ============================================================
-# ПРИМЕНЕНИЕ ВИРТУАЛЬНОЙ СДЕЛКИ
+# ПРИМЕНЕНИЕ СДЕЛКИ
 # ============================================================
 
 def apply_decision(
